@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
+from uuid import uuid4
 
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.transaction_buffer.handle import TransactionBufferHandle
@@ -10,7 +12,7 @@ from litellm.redis.stores.transaction_buffer.python import PythonTransactionBuff
 if TYPE_CHECKING:
     from litellm.caching.redis_cache import RedisCache
 
-__all__ = ["TransactionBufferStore", "transaction_buffer_from_cache"]
+__all__ = ["LegacySpendBatch", "TransactionBufferStore", "transaction_buffer_from_cache"]
 
 
 def transaction_buffer_from_cache(cache: RedisCache) -> TransactionBufferStore:
@@ -18,6 +20,19 @@ def transaction_buffer_from_cache(cache: RedisCache) -> TransactionBufferStore:
     if settings is not None and needs_python_tls(settings.redis_kwargs):
         return TransactionBufferStore(PythonTransactionBuffer(cache))
     return TransactionBufferStore(connect(cache).transaction_buffer())
+
+
+@dataclass(frozen=True, slots=True)
+class LegacySpendBatch:
+    """What one delivery appends to each queue, as ``(queue, value)`` pairs. Publishing it again under the same
+    ``delivery`` appends nothing to a queue that already took its values, so a failed publish is retried whole."""
+
+    delivery: str
+    entries: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def fresh(cls, entries: Iterable[tuple[str, str]]) -> LegacySpendBatch:
+        return cls(str(uuid4()), tuple(entries))
 
 
 class TransactionBufferStore:
@@ -50,12 +65,18 @@ class TransactionBufferStore:
     async def lengths(self, queues: Sequence[str]) -> Sequence[int]:
         return await self._handle.lengths(tuple(queues)) if queues else ()
 
+    async def publish_legacy(self, batch: LegacySpendBatch, max_len: int = 10_000, ttl: int = 86_400) -> Sequence[int]:
+        """Appends the batch's values to each of its queues once in one round trip. Returns each queue's length, in
+        the order the queues first appear."""
+        return await self._handle.publish_legacy(batch.delivery, batch.entries, max(0, max_len), max(0, ttl))
+
     async def pop(self, queue: str, count: int) -> Sequence[str]:
         """Takes up to ``count`` of the oldest values out of the queue. Empty when the queue is."""
         return await self._handle.pop(queue, count)
 
     async def pop_all(self, takes: Sequence[tuple[str, int]]) -> Sequence[Sequence[str]]:
-        """Takes up to each queue's count of its oldest values in one round trip, in the order given."""
+        """Takes up to each queue's count of its oldest values in one round trip, in the order given. A queue
+        whose pop failed reads as empty when another queue gave up values."""
         if not takes:
             return ()
         return await self._handle.pop_all(tuple(takes))

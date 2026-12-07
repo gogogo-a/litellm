@@ -8,17 +8,13 @@ use litellm_config::{CacheMode, CacheSettings, Config, Environment, RedisSetting
 use litellm_env::Lookup;
 use litellm_gateway_inference::{ResponseCaching, RoutingCache};
 use litellm_http::ClientVariant;
-use litellm_python_compat::{
-    flags::{lower_is_true, str_to_bool_or_truthy},
-    number::seconds,
-};
+use litellm_python_compat::{flags::lower_is_true, number::seconds};
 use litellm_redis_client::{RedisClient, RedisEvents};
 use litellm_redis_connect::{HostServices, RedisHosts, TracingEvents};
-use litellm_redis_resolve::{Expected, Surface};
+use litellm_redis_resolve::{Expected, Kwarg, Surface};
 use litellm_redis_store::{Remote, RouterTiers};
 use litellm_redis_types::Resolution;
 use litellm_secrets::SecretResolver;
-use serde::Deserialize;
 
 use crate::{Error, Resources, services::RedisCalls};
 
@@ -74,7 +70,10 @@ pub(crate) async fn plan(config: &Config, secrets: &SecretResolver) -> Result<Pl
             (None, false) => optional_environment(secrets).await.map(Target::Environment),
         },
     };
-    let transaction_buffer_fallback = match (&coordination, use_transaction_buffer(config)) {
+    let transaction_buffer_fallback = match (
+        &coordination,
+        config.general_settings.use_redis_transaction_buffer == Some(true),
+    ) {
         (Some(Target::Configured(_)), _) | (_, false) => None,
         (Some(Target::Environment(_)) | None, true) => {
             resolve(Surface::Environment, secrets).await?
@@ -121,6 +120,12 @@ pub(crate) async fn connect(
             breaker,
         )?)
     };
+    let coordination_supports_buffer = match &plan.coordination {
+        Some(Target::Configured(params) | Target::Environment(params)) => {
+            supports_buffer_tls(params)
+        }
+        None => true,
+    };
     let coordination = match plan.coordination {
         Some(Target::Configured(params)) => Some(client(params)?),
         Some(Target::Environment(params)) => match client(params) {
@@ -135,9 +140,9 @@ pub(crate) async fn connect(
         None => None,
     };
     let transaction_buffer = match (&coordination, plan.transaction_buffer_fallback) {
-        (Some(coordination), _) => Some(coordination.clone()),
-        (None, Some(params)) => Some(client(params)?),
-        (None, None) => None,
+        (Some(coordination), _) if coordination_supports_buffer => Some(coordination.clone()),
+        (None, Some(params)) if supports_buffer_tls(&params) => Some(client(params)?),
+        _ => None,
     };
     let response_cache = plan.response_cache.map(client).transpose()?;
     let router = match plan.router {
@@ -151,6 +156,35 @@ pub(crate) async fn connect(
         response_cache,
         router,
     })
+}
+
+fn supports_buffer_tls(params: &Params) -> bool {
+    use litellm_redis_types::Target;
+
+    let (tls, from_url) = match &params.target {
+        Target::Standalone(target) => (target.tls.is_some(), false),
+        Target::Cluster(target) => (target.tls.is_some(), false),
+        Target::Sentinel(target) => (target.tls.is_some(), false),
+        Target::Url(target) => (target.tls.is_some(), true),
+        Target::Unix(_) => (false, false),
+    };
+    !tls || ![Kwarg::SslCiphers, Kwarg::SslMinVersion]
+        .into_iter()
+        .any(|kwarg| {
+            let name = kwarg.name();
+            if from_url {
+                let query = format!("url ?{name}");
+                params
+                    .ignored
+                    .iter()
+                    .any(|ignored| ignored.setting == query)
+            } else {
+                let environment = kwarg.environment_name();
+                params.ignored.iter().any(|ignored| {
+                    ignored.setting == name || environment.as_ref() == Some(&ignored.setting)
+                })
+            }
+        })
 }
 
 /// The intervals a Python process reads the routing state at: its defaults unless
@@ -231,15 +265,6 @@ async fn optional_environment(secrets: &SecretResolver) -> Option<Params> {
             None
         }
     }
-}
-
-fn use_transaction_buffer(config: &Config) -> bool {
-    config
-        .general_settings
-        .additional_fields
-        .get("use_redis_transaction_buffer")
-        .and_then(|value| litellm_python_compat::Value::deserialize(value).ok())
-        .is_some_and(|value| str_to_bool_or_truthy(&value))
 }
 
 async fn reachable(client: RedisClient) -> Option<RedisClient> {
@@ -326,7 +351,7 @@ mod tests {
     use litellm_router_core::{RouterCache, health::CooldownValue};
     use rstest::rstest;
 
-    use super::{Params, Plan, Target, plan, use_transaction_buffer};
+    use super::{Params, Plan, Target, plan};
     use crate::{Error, Resources};
 
     fn resources(config: &Config, environment: &[(&str, &str)]) -> Resources {
@@ -429,30 +454,6 @@ mod tests {
         #[case] expected: Plan,
     ) {
         assert_eq!(resolved(yaml, environment).await.unwrap(), expected);
-    }
-
-    /// Expected values from `str_to_bool(value) if isinstance(value, str) else value` read as a condition,
-    /// how `get_transaction_buffer_redis_cache` and `should_commit_spend_updates_to_redis` read the setting.
-    #[rstest]
-    #[case::text_true("\"true\"", true)]
-    #[case::padded_text("\" True \"", true)]
-    #[case::text_false("\"false\"", false)]
-    #[case::yes_is_not_true("\"yes\"", false)]
-    #[case::on_is_not_true("\"on\"", false)]
-    #[case::text_one_is_not_true("\"1\"", false)]
-    #[case::number_one("1", true)]
-    #[case::number_zero("0", false)]
-    #[case::boolean("true", true)]
-    #[case::null("null", false)]
-    fn the_transaction_buffer_flag_reads_like_str_to_bool(
-        #[case] value: &str,
-        #[case] expected: bool,
-    ) {
-        let config = Config::from_yaml(&format!(
-            "general_settings:\n  use_redis_transaction_buffer: {value}"
-        ))
-        .unwrap();
-        assert_eq!(use_transaction_buffer(&config), expected);
     }
 
     #[rstest]
@@ -734,6 +735,29 @@ mod tests {
 
         assert!(while_down.is_err());
         assert!(eventually_pings(&coordination).await);
+    }
+
+    #[rstest]
+    #[case::cipher_policy("host: localhost\n    ssl: true\n    ssl_ciphers: ECDHE+AESGCM", &[], false)]
+    #[case::tls_13_only("host: localhost\n    ssl: true\n    ssl_min_version: TLSv1_3", &[], false)]
+    #[case::tls_12_minimum("host: localhost\n    ssl: true\n    ssl_min_version: TLSv1_2", &[], true)]
+    #[case::url_policy("url: 'rediss://localhost/?ssl_ciphers=ECDHE%2BAESGCM'", &[], false)]
+    #[case::url_ignores_host_ciphers("url: rediss://localhost/\n    ssl_ciphers: ECDHE+AESGCM", &[], true)]
+    #[case::environment_policy("host: localhost\n    ssl: true", &[("REDIS_SSL_CIPHERS", "ECDHE+AESGCM")], false)]
+    #[case::no_cipher_policy("host: localhost\n    ssl: true", &[], true)]
+    #[tokio::test]
+    async fn only_supported_tls_policies_get_a_rust_transaction_buffer(
+        #[case] redis: &str,
+        #[case] environment: &[(&str, &str)],
+        #[case] has_buffer: bool,
+    ) {
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  use_redis_transaction_buffer: true\n  coordination_redis:\n    {redis}"
+        ))
+        .unwrap();
+        let clients = connect(&config, environment).await.unwrap();
+        assert!(clients.coordination.is_some());
+        assert_eq!(clients.transaction_buffer.is_some(), has_buffer);
     }
 
     #[rstest]

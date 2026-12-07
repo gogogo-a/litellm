@@ -1,8 +1,9 @@
 use std::time::Duration;
 
+use litellm_redis_client::Namespace;
 use litellm_redis_store::{
     ErrorKind,
-    transaction_buffer::{Queue, TransactionBuffer},
+    transaction_buffer::{LegacySpendBatch, PUBLISH_ONCE, Queue, TransactionBuffer},
 };
 use pyo3::prelude::*;
 
@@ -32,6 +33,25 @@ fn queues<T>(entries: Vec<(Spelled<Queue>, T)>) -> Vec<(Queue, T)> {
 
 #[pymethods]
 impl PyTransactionBuffer {
+    #[classattr]
+    const LEGACY_PUBLISH_SCRIPT: &'static str = PUBLISH_ONCE;
+
+    #[staticmethod]
+    fn legacy_receipt_key(
+        namespace: Option<&str>,
+        queue: Spelled<Queue>,
+        delivery: &str,
+    ) -> PyResult<String> {
+        Namespace::new(namespace.unwrap_or_default())
+            .sibling(queue.0.into(), delivery)
+            .ok_or_else(|| {
+                RedisStoreError::new_err((
+                    <&'static str>::from(ErrorKind::Decode),
+                    "cannot address transaction receipt in the queue slot",
+                ))
+            })
+    }
+
     #[new]
     fn new(client: Option<PyRef<'_, PyRedisClient>>) -> Self {
         Self(client.map(|client| TransactionBuffer::new(client.client.clone())))
@@ -94,6 +114,22 @@ impl PyTransactionBuffer {
         let queues: Vec<_> = queues.into_iter().map(|queue| queue.0).collect();
         redis_async(py, "async_llen_pipeline", kind_error, async move {
             store.lengths(&queues).await
+        })
+    }
+
+    #[pyo3(signature = (delivery, entries, max_len=10_000, ttl=86_400))]
+    fn publish_legacy<'py>(
+        &self,
+        py: Python<'py>,
+        delivery: String,
+        entries: Vec<(Spelled<Queue>, String)>,
+        max_len: usize,
+        ttl: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store()?.with_limits(max_len, Duration::from_secs(ttl));
+        let batch = LegacySpendBatch::delivered(delivery, queues(entries));
+        redis_async(py, "async_rpush_pipeline", kind_error, async move {
+            store.publish_legacy(&batch).await
         })
     }
 
