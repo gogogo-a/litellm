@@ -14,8 +14,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import single_log_line
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants
-from litellm.proxy.mcp_server.auth_profiles import profile_credentials_error
-from litellm.types.mcp import MCPAuth, MCPTransport
+from litellm.proxy.mcp_server.auth_profiles import profile_credentials_error, takes_profiles
+from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.auth_profile import (
     RESERVED_PROFILE_ID,
     ClientCredentialsAuthProfile,
@@ -145,7 +145,7 @@ def has_auth_profiles(server: MCPServer) -> bool:
 
 
 def _takes_profiles(server: MCPServer) -> bool:
-    return server.transport != MCPTransport.stdio and not server.is_byok and not server.spec_path
+    return takes_profiles(transport=server.transport, is_byok=server.is_byok, spec_path=server.spec_path)
 
 
 def select_auth_profile(server: MCPServer, carriers: Sequence[ProfileGrants]) -> MCPAuthProfile | ProfileRefusal | None:
