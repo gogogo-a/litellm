@@ -396,7 +396,13 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
 )
 PRISMA_RELATIONS: Final[frozenset[str]] = _PRISMA_MODELS | _PRISMA_VIEWS
 CHANGE_REQUEST_RELATIONS: Final[frozenset[str]] = frozenset(
-    ("LiteLLM_ChangeRequest", "LiteLLM_ChangeRequestRevision", "LiteLLM_ChangeRequestOutbox")
+    (
+        "LiteLLM_ChangeRequest",
+        "LiteLLM_ChangeRequestRevision",
+        "LiteLLM_ChangeRequestOutbox",
+        "LiteLLM_GovernedAgent",
+        "LiteLLM_GovernedAgentTeamGrant",
+    )
 )
 RAW_SQL_RELATIONS: Final[frozenset[str]] = PRISMA_RELATIONS | CHANGE_REQUEST_RELATIONS
 _TABLE_NAME_METADATA_KEY: Final = "table_name"

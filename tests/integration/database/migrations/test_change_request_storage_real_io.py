@@ -117,6 +117,7 @@ def test_staged_ddl_rolls_back_and_preserves_legacy_writes(
         "LiteLLM_ChangeRequestRevision",
         "LiteLLM_ChangeRequestOutbox",
         "LiteLLM_GovernedAgent",
+        "LiteLLM_GovernedAgentTeamGrant",
     }
     assert db.execute(projection).fetchall() == legacy_rows
     db.execute(_LEGACY_AGENT, ("legacy-write", "legacy assistant"))
@@ -236,6 +237,12 @@ def test_staged_storage_rejects_invalid_request_and_governed_agent_state(
         db.execute(governed, ("original-agent", "missing-team", 1))
     with pytest.raises(CheckViolation, match="config_version"):
         db.execute(governed, ("original-agent", "team-a", 0))
+    db.execute(governed, ("original-agent", "team-a", 1))
+    with pytest.raises(ForeignKeyViolation, match="governed_agent_grant_owner"):
+        db.execute(
+            'INSERT INTO "LiteLLM_GovernedAgentTeamGrant" (team_id, agent_id) VALUES (%s, %s)',
+            ("team-b", "original-agent"),
+        )
 
 
 def test_approval_artifacts_can_commit_or_roll_back_as_a_unit(
@@ -272,6 +279,10 @@ def test_approval_artifacts_can_commit_or_roll_back_as_a_unit(
             ("new-agent", "team-a", 1),
         )
         db.execute(
+            'INSERT INTO "LiteLLM_GovernedAgentTeamGrant" (team_id, agent_id) VALUES (%s, %s)',
+            ("team-a", "new-agent"),
+        )
+        db.execute(
             'INSERT INTO "LiteLLM_AuditLog" (id, action, table_name, object_id) VALUES (%s, %s, %s, %s)',
             ("audit-1", "create", "LiteLLM_AgentsTable", "new-agent"),
         )
@@ -288,10 +299,11 @@ def test_approval_artifacts_can_commit_or_roll_back_as_a_unit(
             SELECT
                 (SELECT count(*) FROM "LiteLLM_AgentsTable"),
                 (SELECT count(*) FROM "LiteLLM_GovernedAgent"),
+                (SELECT count(*) FROM "LiteLLM_GovernedAgentTeamGrant"),
                 (SELECT count(*) FROM "LiteLLM_AuditLog"),
                 (SELECT count(*) FROM "LiteLLM_ChangeRequestOutbox")
             """
-        ).fetchone() == (0, 0, 0, 0)
+        ).fetchone() == (0, 0, 0, 0, 0)
 
         with db.transaction():
             write_approval()
@@ -303,6 +315,8 @@ def test_approval_artifacts_can_commit_or_roll_back_as_a_unit(
             JOIN "LiteLLM_AuditLog" audit ON req.audit_id = audit.id
             JOIN "LiteLLM_AgentsTable" agent ON audit.object_id = agent.agent_id
             JOIN "LiteLLM_GovernedAgent" governed ON agent.agent_id = governed.agent_id
+            JOIN "LiteLLM_GovernedAgentTeamGrant" owner_grant
+              ON (owner_grant.team_id, owner_grant.agent_id) = (governed.owner_team_id, governed.agent_id)
             JOIN "LiteLLM_ChangeRequestOutbox" event
               ON (req.request_id, req.current_revision) = (event.request_id, event.revision)
             """

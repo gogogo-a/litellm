@@ -66,5 +66,16 @@ model LiteLLM_GovernedAgent {
   agent      LiteLLM_AgentsTable @relation(fields: [agent_id], references: [agent_id], onDelete: Restrict, onUpdate: Cascade)
   owner_team LiteLLM_TeamTable   @relation(fields: [owner_team_id], references: [team_id], onDelete: Restrict, onUpdate: Cascade)
 
-  @@index([owner_team_id, agent_id], map: "governed_agent_team_idx")
+  team_grant LiteLLM_GovernedAgentTeamGrant?
+
+  @@unique([owner_team_id, agent_id], map: "governed_agent_owner_key")
+}
+
+model LiteLLM_GovernedAgentTeamGrant {
+  team_id  String
+  agent_id String
+
+  governed_agent LiteLLM_GovernedAgent @relation(fields: [team_id, agent_id], references: [owner_team_id, agent_id], onDelete: Restrict, onUpdate: Cascade, map: "governed_agent_grant_owner")
+
+  @@id([team_id, agent_id])
 }

@@ -96,6 +96,7 @@ class WorkflowConflict(str, Enum):
     MISSING_RESOURCE_ID = "missing_resource_id"
     MISSING_BASE_VERSION = "missing_base_version"
     CHANGED_BASE_VERSION = "changed_base_version"
+    NOT_AUTHORIZED = "not_authorized"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,15 +104,18 @@ class StaleReviewedBase:
     """The adapter cannot apply the reviewed target. Roll back before marking stale."""
 
 
-class _RollbackStaleApproval(Exception):
-    """Unwind the application transaction before recording the stale decision."""
-
-
 WorkflowResult: TypeAlias = WorkflowState | WorkflowConflict
-_ApplyReviewed: TypeAlias = Callable[
-    [WorkflowTransaction, ReviewedChange], Awaitable[AppliedChange | StaleReviewedBase]
-]
+_ApplyRefusal: TypeAlias = StaleReviewedBase | Literal[WorkflowConflict.NOT_AUTHORIZED]
+ApplyResult: TypeAlias = AppliedChange | _ApplyRefusal
+_ApplyReviewed: TypeAlias = Callable[[WorkflowTransaction, ReviewedChange], Awaitable[ApplyResult]]
 _RevisionValues: TypeAlias = tuple[int | None, str, str]
+
+
+class _RollbackApproval(Exception):
+    def __init__(self, refusal: _ApplyRefusal) -> None:
+        super().__init__()
+        self.refusal = refusal
+
 
 _SUBMIT: Final = """
 INSERT INTO "LiteLLM_ChangeRequest" (
@@ -348,8 +352,8 @@ class ChangeRequestWorkflow:
                 if _is_self_review(change, decision):
                     return WorkflowConflict.SELF_REVIEW
                 applied: Final = await apply(tx, change)
-                if isinstance(applied, StaleReviewedBase):
-                    raise _RollbackStaleApproval
+                if not isinstance(applied, AppliedChange):
+                    raise _RollbackApproval(applied)
                 if change.resource_id is not None and applied.resource_id != change.resource_id:
                     raise ValueError("Applied resource did not match the reviewed target")
                 state: Final = await _transition(
@@ -363,7 +367,9 @@ class ChangeRequestWorkflow:
                 )
                 await _event(tx, request, "applied")
                 return state
-        except _RollbackStaleApproval:
+        except _RollbackApproval as error:
+            if not isinstance(error.refusal, StaleReviewedBase):
+                return error.refusal
             async with self._database.tx() as tx:
                 if await _lock(tx, request, "pending") is None:
                     return WorkflowConflict.STATE_OR_REVISION

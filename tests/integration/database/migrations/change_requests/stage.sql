@@ -64,7 +64,14 @@ CREATE TABLE "LiteLLM_GovernedAgent" (
     agent_id TEXT PRIMARY KEY REFERENCES "LiteLLM_AgentsTable"(agent_id) ON DELETE RESTRICT ON UPDATE CASCADE,
     owner_team_id TEXT NOT NULL REFERENCES "LiteLLM_TeamTable"(team_id) ON DELETE RESTRICT ON UPDATE CASCADE,
     config_version BIGINT NOT NULL CHECK (config_version >= 1),
-    retired_at TIMESTAMPTZ(3)
+    retired_at TIMESTAMPTZ(3),
+    CONSTRAINT governed_agent_owner_key UNIQUE (owner_team_id, agent_id)
 );
 
-CREATE INDEX governed_agent_team_idx ON "LiteLLM_GovernedAgent" (owner_team_id, agent_id);
+CREATE TABLE "LiteLLM_GovernedAgentTeamGrant" (
+    team_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    PRIMARY KEY (team_id, agent_id),
+    CONSTRAINT governed_agent_grant_owner FOREIGN KEY (team_id, agent_id)
+        REFERENCES "LiteLLM_GovernedAgent"(owner_team_id, agent_id) ON DELETE RESTRICT ON UPDATE CASCADE
+);

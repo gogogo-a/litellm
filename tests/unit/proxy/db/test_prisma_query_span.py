@@ -115,6 +115,14 @@ def test_a_payload_the_parser_does_not_know_stays_the_legacy_function_named_span
             'SELECT event_id FROM "LiteLLM_ChangeRequestOutbox" WHERE request_id = $1',
             "postgres.select LiteLLM_ChangeRequestOutbox",
         ),
+        (
+            'UPDATE "LiteLLM_GovernedAgent" SET config_version = $1 WHERE agent_id = $2',
+            "postgres.update LiteLLM_GovernedAgent",
+        ),
+        (
+            'DELETE FROM "LiteLLM_GovernedAgentTeamGrant" WHERE agent_id = $1 AND team_id = $2',
+            "postgres.delete LiteLLM_GovernedAgentTeamGrant",
+        ),
         ('SELECT event_id FROM "LiteLLM_ChangeRequestOutboxUnexpected" WHERE request_id = $1', "postgres query_raw"),
     ],
 )
