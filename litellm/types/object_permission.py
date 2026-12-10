@@ -8,7 +8,7 @@ can adopt the type without violating the SDK-must-not-import-from-proxy
 layering rule.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from typing_extensions import ReadOnly, TypedDict
 
@@ -31,3 +31,4 @@ class ObjectPermissionDict(TypedDict, total=False):
     mcp_tool_search_embedding_model: ReadOnly[str | None]
     skills: ReadOnly[list[str] | None]
     apps: ReadOnly[Sequence[str] | None]
+    mcp_auth_profiles: ReadOnly[Mapping[str, str] | None]
