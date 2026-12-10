@@ -72,6 +72,10 @@ class FleetTable(Generic[MappedT]):
         )
         return tuple(self.parse(row) for row in result.mappings())
 
+    async def linked(self, connection: AsyncConnection) -> tuple[MappedT, ...]:
+        result: Final = await connection.execute(self.query.order_by(self.resources.c.id, self.targets.c.dataplane_id))
+        return tuple(self.parse(row) for row in result.mappings())
+
     async def resources_managed(self, connection: AsyncConnection) -> tuple[tuple[MappedT, ...], ...]:
         result: Final = await connection.execute(
             self.query.where(self.managed).order_by(self.resources.c.id, self.targets.c.dataplane_id)

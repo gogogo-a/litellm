@@ -70,3 +70,13 @@ class FleetKeyStatus(ManagedFleetKey, frozen=True):
 
 class RegionalFleetKey(FleetKeyLimits):
     key_id: str
+
+
+class RegionalFleetKeyRef(BaseModel, frozen=True):
+    key_id: str
+    key_alias: str | None
+
+
+class RegionalFleetKeyPage(BaseModel, frozen=True):
+    keys: tuple[RegionalFleetKeyRef, ...]
+    next_after: str | None
