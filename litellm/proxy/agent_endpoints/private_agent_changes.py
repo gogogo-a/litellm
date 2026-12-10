@@ -1,12 +1,23 @@
 import asyncio
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Final, Literal, TypeAlias
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, JsonValue, TypeAdapter, ValidationError, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+)
 from typing_extensions import assert_never
 
 from litellm.litellm_core_utils.url_utils import validate_url
@@ -38,22 +49,25 @@ class _ProposalModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
-class PrivateAgentConfig(_ProposalModel):
-    name: _AgentName
-    url: HttpUrl
+def _credential_free_destination(url: HttpUrl) -> HttpUrl:
+    if url.scheme != "https" or any(part is not None for part in (url.username, url.password, url.query, url.fragment)):
+        raise ValueError("Use an HTTPS destination without credentials, a query, or a fragment")
+    return url
+
+
+_Destination: TypeAlias = Annotated[HttpUrl, AfterValidator(_credential_free_destination)]
+
+
+class _AgentLimits(_ProposalModel):
     rpm_limit: _Limit | None = None
     tpm_limit: _Limit | None = None
     session_rpm_limit: _Limit | None = None
     session_tpm_limit: _Limit | None = None
 
-    @field_validator("url")
-    @classmethod
-    def credential_free_destination(cls, url: HttpUrl) -> HttpUrl:
-        if url.scheme != "https" or any(
-            part is not None for part in (url.username, url.password, url.query, url.fragment)
-        ):
-            raise ValueError("Use an HTTPS destination without credentials, a query, or a fragment")
-        return url
+
+class PrivateAgentConfig(_AgentLimits):
+    name: _AgentName
+    url: _Destination
 
     def agent_definition(self) -> AgentDefinition:
         return AgentDefinition(
@@ -77,6 +91,34 @@ class UpdatePrivateAgent(_ProposalModel):
     config: PrivateAgentConfig
 
 
+class _AgentConfigPatch(_AgentLimits):
+    name: _AgentName | None = None
+    url: _Destination | None = None
+
+    @field_validator("name", "url", mode="before")
+    @classmethod
+    def _reject_clear(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("An agent name and destination cannot be cleared")
+        return value
+
+    def apply_to(self, config: PrivateAgentConfig) -> PrivateAgentConfig:
+        return PrivateAgentConfig.model_validate(
+            {**config.model_dump(mode="json"), **self.model_dump(mode="json", exclude_unset=True)}
+        )
+
+
+class RevisePrivateAgentCreation(_ProposalModel):
+    operation: Literal["create"] = "create"
+    config: _AgentConfigPatch
+
+
+class EditPrivateAgent(_ProposalModel):
+    operation: Literal["update"] = "update"
+    agent_id: Annotated[str, Field(min_length=1, max_length=128)]
+    config: _AgentConfigPatch
+
+
 class RetirePrivateAgent(_ProposalModel):
     operation: Literal["retire"] = "retire"
     agent_id: Annotated[str, Field(min_length=1, max_length=128)]
@@ -86,6 +128,22 @@ PrivateAgentProposal: TypeAlias = Annotated[
     CreatePrivateAgent | UpdatePrivateAgent | RetirePrivateAgent, Field(discriminator="operation")
 ]
 _Proposal: Final[TypeAdapter[PrivateAgentProposal]] = TypeAdapter(PrivateAgentProposal)
+PrivateAgentDraft: TypeAlias = Annotated[
+    CreatePrivateAgent | EditPrivateAgent | RetirePrivateAgent, Field(discriminator="operation")
+]
+PrivateAgentRevision: TypeAlias = Annotated[
+    RevisePrivateAgentCreation | EditPrivateAgent | RetirePrivateAgent, Field(discriminator="operation")
+]
+
+
+def draft_intent(draft: PrivateAgentDraft) -> Mapping[str, JsonValue]:
+    payload: Final = _JsonObject.validate_python(draft.model_dump(mode="json"))
+    if isinstance(draft, EditPrivateAgent):
+        return {
+            **payload,
+            "config": _JsonObject.validate_python(draft.config.model_dump(mode="json", exclude_unset=True)),
+        }
+    return payload
 
 
 class _ReviewedAgent(_ProposalModel):
@@ -122,9 +180,94 @@ class PrivateAgentPreview(_ProposalModel):
     )
 
 
+class PrivateAgentCheck(_ProposalModel):
+    name: Literal["destination_policy"] = "destination_policy"
+    result: Literal["passed"] = "passed"
+    checked_at: datetime
+
+
 class _ReviewSnapshot(_ProposalModel):
     preview: PrivateAgentPreview
     base_digest: str | None
+    checks: tuple[PrivateAgentCheck, ...] = ()
+    edited_fields: tuple[str, ...] | None = None
+
+
+def review_evidence(revision: PreparedRevision) -> tuple[PrivateAgentPreview, tuple[PrivateAgentCheck, ...]]:
+    snapshot: Final = _ReviewSnapshot.model_validate(revision.review_snapshot)
+    return snapshot.preview, snapshot.checks
+
+
+class AgentChangeRefusal(str, Enum):
+    NOT_ALLOWED = "not_allowed"
+    BASE_UNAVAILABLE = "base_unavailable"
+
+
+def _edited_fields(snapshot: _ReviewSnapshot) -> frozenset[str]:
+    if snapshot.edited_fields is None:
+        return frozenset(PrivateAgentConfig.model_fields)
+    return frozenset(snapshot.edited_fields)
+
+
+def _edit_base(
+    agent_id: str, live: PrivateAgentConfig, revising: PreparedRevision | None
+) -> tuple[PrivateAgentConfig, frozenset[str]] | AgentChangeRefusal:
+    if revising is None:
+        return live, frozenset()
+    prior: Final = _Proposal.validate_python(revising.proposal)
+    if not isinstance(prior, UpdatePrivateAgent) or prior.agent_id != agent_id:
+        return AgentChangeRefusal.BASE_UNAVAILABLE
+    return prior.config, _edited_fields(_ReviewSnapshot.model_validate(revising.review_snapshot))
+
+
+def _resolve_edit(
+    edit: EditPrivateAgent, live: PrivateAgentConfig, revising: PreparedRevision | None
+) -> tuple[UpdatePrivateAgent, tuple[str, ...]] | AgentChangeRefusal:
+    base: Final = _edit_base(edit.agent_id, live, revising)
+    if isinstance(base, AgentChangeRefusal):
+        return base
+    starting_config, prior_fields = base
+    config: Final = edit.config.apply_to(starting_config)
+    return UpdatePrivateAgent(agent_id=edit.agent_id, config=config), tuple(
+        sorted(prior_fields | edit.config.model_fields_set)
+    )
+
+
+def _revise_creation(
+    patch: RevisePrivateAgentCreation, revising: PreparedRevision | None
+) -> CreatePrivateAgent | AgentChangeRefusal:
+    if revising is None:
+        return AgentChangeRefusal.BASE_UNAVAILABLE
+    prior: Final = _Proposal.validate_python(revising.proposal)
+    if not isinstance(prior, CreatePrivateAgent):
+        return AgentChangeRefusal.BASE_UNAVAILABLE
+    return CreatePrivateAgent(config=patch.config.apply_to(prior.config))
+
+
+def _review_proposal(
+    draft: PrivateAgentProposal | PrivateAgentRevision,
+    live: PrivateAgentConfig | None,
+    revising: PreparedRevision | None,
+) -> tuple[PrivateAgentProposal, tuple[str, ...] | None] | AgentChangeRefusal:
+    if isinstance(draft, RevisePrivateAgentCreation):
+        creation: Final = _revise_creation(draft, revising)
+        return creation if isinstance(creation, AgentChangeRefusal) else (creation, None)
+    if not isinstance(draft, EditPrivateAgent):
+        return draft, None
+    if live is None:
+        return AgentChangeRefusal.BASE_UNAVAILABLE
+    return _resolve_edit(draft, live, revising)
+
+
+def _rebase_draft(previous: PreparedRevision) -> PrivateAgentDraft:
+    proposal: Final = _Proposal.validate_python(previous.proposal)
+    if not isinstance(proposal, UpdatePrivateAgent):
+        return proposal
+    snapshot: Final = _ReviewSnapshot.model_validate(previous.review_snapshot)
+    patch: Final = _AgentConfigPatch.model_validate(
+        proposal.config.model_dump(mode="json", include=set(_edited_fields(snapshot)))
+    )
+    return EditPrivateAgent(agent_id=proposal.agent_id, config=patch)
 
 
 class _LiveAgent(_ProposalModel):
@@ -151,11 +294,6 @@ class AgentPublicationPolicy:
 class AgentApprovalCheck:
     proposal: PrivateAgentProposal
     policy: AgentPublicationPolicy
-
-
-class AgentChangeRefusal(str, Enum):
-    NOT_ALLOWED = "not_allowed"
-    BASE_UNAVAILABLE = "base_unavailable"
 
 
 _LIVE_AGENT: Final = """
@@ -257,7 +395,7 @@ class PrivateAgentChanges:
         self,
         team_id: str,
         actor: Submitter,
-        proposal: PrivateAgentProposal,
+        proposal: PrivateAgentProposal | PrivateAgentRevision,
         *,
         revising: PreparedRevision | None = None,
     ) -> tuple[PreparedRevision, PrivateAgentPreview] | AgentChangeRefusal:
@@ -268,10 +406,10 @@ class PrivateAgentChanges:
                 return AgentChangeRefusal.NOT_ALLOWED
             live: Final = (
                 None
-                if isinstance(proposal, CreatePrivateAgent)
+                if proposal.operation == "create"
                 else await _live_agent(tx, team_id, proposal.agent_id, for_update=False)
             )
-            if not isinstance(proposal, CreatePrivateAgent) and live is None:
+            if proposal.operation != "create" and live is None:
                 return AgentChangeRefusal.BASE_UNAVAILABLE
         base_version: Final = live.config_version if live is not None else None
         base_digest: Final = live.digest() if live is not None else None
@@ -279,9 +417,14 @@ class PrivateAgentChanges:
             reviewed: Final = _ReviewSnapshot.model_validate(revising.review_snapshot)
             if (base_version, base_digest) != (revising.base_version, reviewed.base_digest):
                 return AgentChangeRefusal.BASE_UNAVAILABLE
-        after: Final = None if isinstance(proposal, RetirePrivateAgent) else proposal.config
+        review: Final = _review_proposal(proposal, live.config if live is not None else None, revising)
+        if isinstance(review, AgentChangeRefusal):
+            return review
+        reviewed_proposal, edited_fields = review
+        after: Final = None if isinstance(reviewed_proposal, RetirePrivateAgent) else reviewed_proposal.config
         if after is not None and not policy.allows(after):
             return AgentChangeRefusal.NOT_ALLOWED
+        checks: Final = () if after is None else (PrivateAgentCheck(checked_at=datetime.now(timezone.utc)),)
         before: Final = live.config if live is not None and str(live.config.url) in policy.destinations else None
         destination_changed: Final = (live.config.url if live is not None else None) != (
             after.url if after is not None else None
@@ -294,15 +437,23 @@ class PrivateAgentChanges:
             if before is not None and after is not None and (before.name, before.url) == (after.name, after.url)
             else "high",
         )
-        snapshot: Final = _ReviewSnapshot(preview=preview, base_digest=base_digest)
+        snapshot: Final = _ReviewSnapshot(
+            preview=preview, base_digest=base_digest, checks=checks, edited_fields=edited_fields
+        )
         return (
             PreparedRevision(
                 base_version=base_version,
-                proposal=_JsonObject.validate_python(proposal.model_dump(mode="json")),
+                proposal=_JsonObject.validate_python(reviewed_proposal.model_dump(mode="json")),
                 review_snapshot=_JsonObject.validate_python(snapshot.model_dump(mode="json")),
             ),
             preview,
         )
+
+    async def prepare_rebase(
+        self, team_id: str, actor: Submitter, previous: PreparedRevision
+    ) -> tuple[PreparedRevision, PrivateAgentPreview] | AgentChangeRefusal:
+        """Apply only the author's explicit edits to the current live configuration."""
+        return await self.prepare(team_id, actor, _rebase_draft(previous))
 
     async def check_approval(self, change: ReviewedChange) -> AgentApprovalCheck | AgentChangeRefusal:
         """Validate the reviewed destination outside the write transaction, with a bounded wait."""

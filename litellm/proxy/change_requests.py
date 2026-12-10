@@ -44,14 +44,18 @@ class PreparedRevision(_WorkflowModel):
     review_snapshot: Mapping[str, JsonValue]
 
 
-class Submission(_WorkflowModel):
+class SubmissionScope(_WorkflowModel):
     team_id: _NonEmpty
     actor: Submitter
     idempotency_key: _NonEmpty
     resource_type: _NonEmpty
     resource_id: _NonEmpty | None = None
     operation: _Operation
+
+
+class Submission(SubmissionScope):
     revision: PreparedRevision
+    intent: Mapping[str, JsonValue] | None = None
 
 
 class RequestRef(_WorkflowModel):
@@ -83,6 +87,16 @@ class ReviewedChange(_WorkflowModel):
     revision: PreparedRevision
 
 
+class RequestScope(_WorkflowModel):
+    team_id: _NonEmpty
+    resource_type: _NonEmpty
+    owner: Submitter | None
+
+
+class RequestView(WorkflowState):
+    change: ReviewedChange
+
+
 class AppliedChange(_WorkflowModel):
     resource_id: _NonEmpty
     audit_id: _NonEmpty
@@ -109,6 +123,7 @@ _ApplyRefusal: TypeAlias = StaleReviewedBase | Literal[WorkflowConflict.NOT_AUTH
 ApplyResult: TypeAlias = AppliedChange | _ApplyRefusal
 _ApplyReviewed: TypeAlias = Callable[[WorkflowTransaction, ReviewedChange], Awaitable[ApplyResult]]
 _RevisionValues: TypeAlias = tuple[int | None, str, str]
+AuthorizeChange: TypeAlias = Callable[[WorkflowTransaction], Awaitable[bool]]
 
 
 class _RollbackApproval(Exception):
@@ -128,10 +143,10 @@ RETURNING request_id::text, status, current_revision, decided_by, decision_note
 """
 
 _REPLAY: Final = """
-SELECT request_id::text, status, current_revision, decided_by, decision_note
+SELECT request_id::text, status, current_revision, decided_by, decision_note,
+       submit_fingerprint = decode($5, 'hex') AS same_intent
 FROM "LiteLLM_ChangeRequest"
 WHERE team_id = $1 AND submitter_kind = $2 AND submitter_id = $3 AND idempotency_key = $4
-  AND submit_fingerprint = decode($5, 'hex')
 """
 
 _INSERT_REVISION: Final = """
@@ -150,6 +165,28 @@ _READ: Final = """
 SELECT request_id::text, status, current_revision, decided_by, decision_note
 FROM "LiteLLM_ChangeRequest" WHERE team_id = $1 AND request_id = $2::text::uuid
 """
+
+_SCOPED_VIEW: Final = """
+SELECT q.request_id::text, q.status, q.current_revision, q.decided_by, q.decision_note,
+       jsonb_build_object('team_id', q.team_id, 'submitter_kind', q.submitter_kind, 'submitter_id', q.submitter_id,
+           'resource_type', q.resource_type, 'resource_id', q.resource_id, 'operation', q.operation,
+           'revision', jsonb_build_object('base_version', r.base_version, 'proposal', r.proposal,
+                                          'review_snapshot', r.review_snapshot)) AS change
+FROM "LiteLLM_ChangeRequest" q
+JOIN "LiteLLM_ChangeRequestRevision" r ON (r.request_id, r.revision) = (q.request_id, q.current_revision)
+WHERE q.team_id = $1 AND q.resource_type = $2
+  AND ($3::text IS NULL OR (q.submitter_kind = $3 AND q.submitter_id = $4))
+"""
+
+_READ_VIEW: Final = _SCOPED_VIEW + " AND q.request_id = $5::text::uuid"
+_LIST_VIEWS: Final = (
+    _SCOPED_VIEW
+    + """
+  AND ($5::text IS NULL OR q.request_id > $5::text::uuid)
+ORDER BY q.request_id
+LIMIT $6
+"""
+)
 
 _LOCK: Final = """
 SELECT q.team_id, q.submitter_kind, q.submitter_id, q.resource_type, q.resource_id, q.operation,
@@ -179,6 +216,29 @@ def _revision_values(operation: _Operation, revision: PreparedRevision) -> _Revi
     if operation != "create" and revision.base_version is None:
         return WorkflowConflict.MISSING_BASE_VERSION
     return revision.base_version, _canonical_json(revision.proposal), _canonical_json(revision.review_snapshot)
+
+
+def _replay_args(submission: SubmissionScope, proposal: Mapping[str, JsonValue]) -> tuple[str, str, str, str, str]:
+    fingerprint: Final = hashlib.sha256(
+        _canonical_json(
+            (submission.resource_type, submission.resource_id, submission.operation, _canonical_json(proposal))
+        ).encode()
+    ).hexdigest()
+    return submission.team_id, submission.actor.kind, submission.actor.id, submission.idempotency_key, fingerprint
+
+
+async def _replay(tx: WorkflowTransaction, args: tuple[str, str, str, str, str]) -> WorkflowResult | None:
+    rows: Final = await tx.query_raw(_REPLAY, *args)
+    if not rows:
+        return None
+    if rows[0]["same_intent"] is not True:
+        return WorkflowConflict.DIFFERENT_SUBMISSION
+    return WorkflowState.model_validate({field: value for field, value in rows[0].items() if field != "same_intent"})
+
+
+def _view_args(scope: RequestScope) -> tuple[str, str, str | None, str | None]:
+    owner: Final = scope.owner
+    return scope.team_id, scope.resource_type, owner.kind if owner else None, owner.id if owner else None
 
 
 async def _insert_revision(tx: WorkflowTransaction, request: RequestRef, values: _RevisionValues) -> None:
@@ -237,7 +297,7 @@ class ChangeRequestWorkflow:
     def __init__(self, database: WorkflowDatabase) -> None:
         self._database = database
 
-    async def submit(self, submission: Submission) -> WorkflowResult:
+    async def submit(self, submission: Submission, *, authorize: AuthorizeChange | None = None) -> WorkflowResult:
         """Deduplicate by caller and client intent, not server-generated review checks."""
         if submission.operation != "create" and submission.resource_id is None:
             return WorkflowConflict.MISSING_RESOURCE_ID
@@ -245,47 +305,76 @@ class ChangeRequestWorkflow:
         values: Final = _revision_values(submission.operation, submission.revision)
         if isinstance(values, WorkflowConflict):
             return values
-        _, proposal_json, _ = values
-        fingerprint: Final = hashlib.sha256(
-            _canonical_json(
-                (
-                    submission.resource_type,
-                    submission.resource_id,
-                    submission.operation,
-                    proposal_json,
-                )
-            ).encode()
-        ).hexdigest()
-        scope: Final = (request.team_id, submission.actor.kind, submission.actor.id, submission.idempotency_key)
+        intent: Final = submission.revision.proposal if submission.intent is None else submission.intent
+        replay_args: Final = _replay_args(submission, intent)
         async with self._database.tx() as tx:
+            if authorize is not None and not await authorize(tx):
+                return WorkflowConflict.NOT_AUTHORIZED
             rows: Final = await tx.query_raw(
                 _SUBMIT,
                 str(request.request_id),
-                *scope,
-                fingerprint,
+                *replay_args,
                 submission.resource_type,
                 submission.resource_id,
                 submission.operation,
             )
             if not rows:
-                replay: Final = await tx.query_raw(_REPLAY, *scope, fingerprint)
-                if not replay:
-                    return WorkflowConflict.DIFFERENT_SUBMISSION
-                return WorkflowState.model_validate(replay[0])
+                return await _replay(tx, replay_args) or WorkflowConflict.DIFFERENT_SUBMISSION
             await _insert_revision(tx, request, values)
             await _event(tx, request, "submitted")
             return WorkflowState.model_validate(rows[0])
+
+    async def replay(
+        self, submission: SubmissionScope, proposal: Mapping[str, JsonValue], *, authorize: AuthorizeChange
+    ) -> WorkflowResult | None:
+        """Return a previous matching submission before rebuilding its current checks."""
+        async with self._database.tx() as tx:
+            if not await authorize(tx):
+                return WorkflowConflict.NOT_AUTHORIZED
+            return await _replay(tx, _replay_args(submission, proposal))
+
+    async def read_view(
+        self, scope: RequestScope, request_id: UUID, *, authorize: AuthorizeChange
+    ) -> RequestView | Literal[WorkflowConflict.NOT_AUTHORIZED] | None:
+        async with self._database.tx() as tx:
+            if not await authorize(tx):
+                return WorkflowConflict.NOT_AUTHORIZED
+            rows: Final = await tx.query_raw(_READ_VIEW, *_view_args(scope), str(request_id))
+            return RequestView.model_validate(rows[0]) if rows else None
+
+    async def list_views(
+        self, scope: RequestScope, *, after: UUID | None, limit: int, authorize: AuthorizeChange
+    ) -> tuple[RequestView, ...] | Literal[WorkflowConflict.NOT_AUTHORIZED]:
+        async with self._database.tx() as tx:
+            if not await authorize(tx):
+                return WorkflowConflict.NOT_AUTHORIZED
+            rows: Final = await tx.query_raw(_LIST_VIEWS, *_view_args(scope), str(after) if after else None, limit)
+            return tuple(RequestView.model_validate(row) for row in rows)
 
     async def read(self, team_id: str, request_id: UUID) -> WorkflowState | None:
         async with self._database.tx() as tx:
             rows: Final = await tx.query_raw(_READ, team_id, str(request_id))
             return WorkflowState.model_validate(rows[0]) if rows else None
 
-    async def revise(self, request: RequestRef, actor: Submitter, revision: PreparedRevision) -> WorkflowResult:
-        return await self._new_revision(request, actor, revision, "pending")
+    async def revise(
+        self,
+        request: RequestRef,
+        actor: Submitter,
+        revision: PreparedRevision,
+        *,
+        authorize: AuthorizeChange | None = None,
+    ) -> WorkflowResult:
+        return await self._new_revision(request, actor, revision, "pending", authorize)
 
-    async def rebase(self, request: RequestRef, actor: Submitter, revision: PreparedRevision) -> WorkflowResult:
-        return await self._new_revision(request, actor, revision, "stale")
+    async def rebase(
+        self,
+        request: RequestRef,
+        actor: Submitter,
+        revision: PreparedRevision,
+        *,
+        authorize: AuthorizeChange | None = None,
+    ) -> WorkflowResult:
+        return await self._new_revision(request, actor, revision, "stale", authorize)
 
     async def _new_revision(
         self,
@@ -293,6 +382,7 @@ class ChangeRequestWorkflow:
         actor: Submitter,
         revision: PreparedRevision,
         status: Literal["pending", "stale"],
+        authorize: AuthorizeChange | None,
     ) -> WorkflowResult:
         async with self._database.tx() as tx:
             current: Final = await _lock(tx, request, status)
@@ -300,6 +390,8 @@ class ChangeRequestWorkflow:
                 return WorkflowConflict.STATE_OR_REVISION
             if not _is_submitter(current, actor):
                 return WorkflowConflict.NOT_SUBMITTER
+            if authorize is not None and not await authorize(tx):
+                return WorkflowConflict.NOT_AUTHORIZED
             values: Final = _revision_values(current.operation, revision)
             if isinstance(values, WorkflowConflict):
                 return values
@@ -311,22 +403,35 @@ class ChangeRequestWorkflow:
             await _insert_revision(tx, next_revision, values)
             return await _transition(tx, request, "pending", next_revision.revision)
 
-    async def withdraw(self, request: RequestRef, actor: Submitter, note: str | None = None) -> WorkflowResult:
+    async def withdraw(
+        self,
+        request: RequestRef,
+        actor: Submitter,
+        note: str | None = None,
+        *,
+        authorize: AuthorizeChange | None = None,
+    ) -> WorkflowResult:
         async with self._database.tx() as tx:
             change: Final = await _lock(tx, request, "pending", "stale")
             if change is None:
                 return WorkflowConflict.STATE_OR_REVISION
             if not _is_submitter(change, actor):
                 return WorkflowConflict.NOT_SUBMITTER
+            if authorize is not None and not await authorize(tx):
+                return WorkflowConflict.NOT_AUTHORIZED
             return await _transition(tx, request, "withdrawn", request.revision, actor_id=actor.id, note=note)
 
-    async def reject(self, request: RequestRef, decision: ReviewDecision) -> WorkflowResult:
+    async def reject(
+        self, request: RequestRef, decision: ReviewDecision, *, authorize: AuthorizeChange | None = None
+    ) -> WorkflowResult:
         async with self._database.tx() as tx:
             change: Final = await _lock(tx, request, "pending")
             if change is None:
                 return WorkflowConflict.STATE_OR_REVISION
             if _is_self_review(change, decision):
                 return WorkflowConflict.SELF_REVIEW
+            if authorize is not None and not await authorize(tx):
+                return WorkflowConflict.NOT_AUTHORIZED
             state: Final = await _transition(
                 tx,
                 request,

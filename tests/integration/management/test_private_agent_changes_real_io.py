@@ -235,7 +235,10 @@ async def test_direct_edit_makes_the_review_stale_without_overwriting_the_agent(
     preparation: Final = await agent_proposals.changes.prepare(_TEAM, _AUTHOR, proposal, revising=review.revision)
     assert not isinstance(preparation, AgentChangeRefusal), preparation
     prepared, _ = preparation
-    assert prepared == review.revision
+    without_check_history: Final = {"review_snapshot": {"checks"}}
+    assert prepared.model_dump(exclude=without_check_history) == review.revision.model_dump(
+        exclude=without_check_history
+    )
     write_rows(
         'UPDATE "LiteLLM_AgentsTable" SET rpm_limit = 55 WHERE agent_id = %s',
         (agent_id,),
