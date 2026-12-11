@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable, Mapping
+from ssl import TLSVersion
 from types import MappingProxyType
 from typing import Final
 
@@ -7,6 +8,7 @@ import pytest
 from litellm import constants
 from litellm.redis.stores.connection import RedisStores
 from litellm.redis.stores.transaction_buffer import TransactionBufferStore
+from litellm.redis.stores.transaction_buffer.python import needs_python_tls
 from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.proxy.spend_tracking.native_budgets_replica import refused_redis_client
 
@@ -26,6 +28,27 @@ _QUEUES: Final = (
     constants.REDIS_GATEWAY_REQUESTS_BUFFER_KEY,
     constants.REDIS_REQUEST_ERRORS_BUFFER_KEY,
 )
+
+
+@pytest.mark.parametrize(
+    ("settings", "use_python"),
+    (
+        ({"host": "localhost"}, False),
+        ({"host": "localhost", "ssl": True}, False),
+        ({"host": "localhost", "ssl": True, "ssl_min_version": TLSVersion.TLSv1_2}, False),
+        ({"host": "localhost", "ssl": True, "ssl_min_version": TLSVersion.TLSv1_3}, True),
+        ({"host": "localhost", "ssl": "true", "ssl_ciphers": "ECDHE+AESGCM"}, True),
+        ({"host": "localhost", "ssl": False, "ssl_min_version": TLSVersion.TLSv1_3}, False),
+        ({"url": "rediss://localhost/0", "ssl_min_version": TLSVersion.TLSv1_3}, False),
+        ({"url": "rediss://localhost/0?ssl_ciphers=ECDHE%2BAESGCM"}, True),
+        (
+            {"url": "rediss://localhost", "startup_nodes": ("localhost",), "ssl": True, "ssl_ciphers": "ECDHE+AESGCM"},
+            True,
+        ),
+    ),
+)
+def test_buffer_keeps_python_when_its_redis_tls_policy_is_stricter(settings: Mapping[str, object], use_python: bool):
+    assert needs_python_tls(settings) is use_python
 
 
 def _store_on_refused_redis() -> TransactionBufferStore:

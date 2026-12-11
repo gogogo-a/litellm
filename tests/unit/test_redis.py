@@ -27,12 +27,12 @@ from litellm._redis import (
     _get_redis_kwargs,
     _get_redis_url_kwargs,
     _pretty_print_redis_config,
-    _uses_tls,
     get_redis_async_client,
     get_redis_client,
     get_redis_connection_pool,
     get_redis_url_from_environment,
     merge_redis_kwargs,
+    uses_redis_tls,
 )
 from litellm._redis_credential_provider import (
     AzureADCredentialProvider,
@@ -513,7 +513,7 @@ def test_aws_iam_auth_accepts_tls_connections(clean_redis_environment, transport
 
 @pytest.mark.parametrize("ssl", ["true", "True", "TRUE", "1", "yes", "YES", "false", "0", "no", "off", "", "maybe"])
 def test_tls_detection_agrees_with_the_ssl_kwarg_coercion(ssl):
-    assert _uses_tls({"ssl": ssl}) is _coerce_redis_kwargs_types({"ssl": ssl})["ssl"]
+    assert uses_redis_tls({"ssl": ssl}) is _coerce_redis_kwargs_types({"ssl": ssl})["ssl"]
 
 
 def test_aws_iam_settings_are_removed_for_url_and_static_credentials(clean_redis_environment):

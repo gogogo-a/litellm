@@ -1,11 +1,23 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
+from litellm.redis.stores.connection import connect
 from litellm.redis.stores.transaction_buffer.handle import TransactionBufferHandle
+from litellm.redis.stores.transaction_buffer.python import PythonTransactionBuffer, needs_python_tls
 
-__all__ = ["TransactionBufferStore"]
+if TYPE_CHECKING:
+    from litellm.caching.redis_cache import RedisCache
+
+__all__ = ["TransactionBufferStore", "transaction_buffer_from_cache"]
+
+
+def transaction_buffer_from_cache(cache: RedisCache) -> TransactionBufferStore:
+    settings: Final = cache.store_settings
+    if settings is not None and needs_python_tls(settings.redis_kwargs):
+        return TransactionBufferStore(PythonTransactionBuffer(cache))
+    return TransactionBufferStore(connect(cache).transaction_buffer())
 
 
 class TransactionBufferStore:

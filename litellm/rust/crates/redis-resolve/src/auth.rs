@@ -58,7 +58,7 @@ pub(super) fn redis_auth(
     }
 }
 
-// _uses_tls: a url's scheme decides unless cluster nodes are set, otherwise the ssl kwarg does
+// uses_redis_tls: a url's scheme decides unless cluster nodes are set, otherwise the ssl kwarg does
 fn uses_tls(options: &Options) -> Result<bool, Error> {
     match (&options.startup_nodes, text(options.url.as_ref())) {
         (None, Some(url)) => Ok(url

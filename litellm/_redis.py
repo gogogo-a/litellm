@@ -289,7 +289,7 @@ def _coerces_to_true(value: object | None) -> bool:
     return _str_to_bool(value) if isinstance(value, str) else bool(value)
 
 
-def _uses_tls(redis_kwargs: Mapping[str, object]) -> bool:
+def uses_redis_tls(redis_kwargs: Mapping[str, object]) -> bool:
     if redis_kwargs.get("startup_nodes") is not None:
         return _coerces_to_true(redis_kwargs.get("ssl"))
     url: Final = redis_kwargs.get("url")
@@ -653,7 +653,7 @@ def _get_redis_client_logic(**env_overrides: object) -> dict[str, object]:
                 "for Redis. Using Azure AD. Remove one to avoid misconfiguration."
             )
         elif _aws_iam_enabled:
-            if not _uses_tls(redis_kwargs):
+            if not uses_redis_tls(redis_kwargs):
                 raise ValueError("AWS ElastiCache IAM Redis authentication requires TLS")
             verbose_logger.debug("Setting up AWS ElastiCache IAM authentication for Redis.")
             redis_kwargs["credential_provider"] = _build_elasticache_iam_provider(redis_kwargs)

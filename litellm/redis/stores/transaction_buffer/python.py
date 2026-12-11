@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+from collections.abc import Awaitable, Mapping, Sequence
+from ssl import TLSVersion
+from typing import TYPE_CHECKING, Final, TypeVar
+from urllib.parse import parse_qs, urlsplit
+
+from redis.exceptions import RedisError
+
+from litellm._redis import uses_redis_tls
+from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
+from litellm.rust_bridge._rust import RedisStoreError
+
+if TYPE_CHECKING:
+    from litellm.caching.redis_cache import RedisCache
+    from litellm.types.caching import RedisPipelineLpopOperation
+
+_Result = TypeVar("_Result")
+
+
+def needs_python_tls(settings: Mapping[str, object]) -> bool:
+    url: Final = settings.get("url")
+    if not settings.get("startup_nodes") and isinstance(url, str):
+        parsed: Final = urlsplit(url)
+        if parsed.scheme != "rediss":
+            return False
+        query: Final = parse_qs(parsed.query)
+        return "ssl_ciphers" in query or "ssl_min_version" in query
+    if not uses_redis_tls(settings):
+        return False
+    return settings.get("ssl_ciphers") is not None or settings.get("ssl_min_version") not in (
+        None,
+        TLSVersion.MINIMUM_SUPPORTED,
+        TLSVersion.TLSv1,
+        TLSVersion.TLSv1_1,
+        TLSVersion.TLSv1_2,
+    )
+
+
+async def _redis_result(operation: Awaitable[_Result]) -> _Result:
+    try:
+        return await operation
+    except RedisCircuitBreakerOpenError as error:
+        raise RedisStoreError("breaker_open", str(error)) from error
+    except (RedisError, OSError) as error:
+        raise RedisStoreError("transport", str(error)) from error
+
+
+class PythonTransactionBuffer:
+    """Keep the original RedisCache connection when Rust cannot enforce its TLS policy."""
+
+    def __init__(self, cache: RedisCache) -> None:
+        self._cache: Final = cache
+
+    async def push(self, queue: str, values: Sequence[str]) -> int:
+        return await _redis_result(self._cache.async_rpush(queue, values))
+
+    async def push_trimmed(self, queue: str, values: Sequence[str], max_len: int, ttl: int = 0) -> int:
+        return await _redis_result(self._cache.async_rpush_and_trim(queue, values, max_len=max_len, ttl=ttl))
+
+    async def push_all(
+        self, entries: Sequence[tuple[str, Sequence[str]]], max_len: int = 0, ttl: int = 0
+    ) -> Sequence[int]:
+        return await _redis_result(
+            self._cache.async_rpush_pipeline(
+                tuple({"key": queue, "values": values, "max_len": max_len, "ttl": ttl} for queue, values in entries)
+            )
+        )
+
+    async def lengths(self, queues: Sequence[str]) -> Sequence[int]:
+        return await _redis_result(self._cache.async_llen_pipeline(queues))
+
+    async def pop(self, queue: str, count: int) -> Sequence[str]:
+        if count <= 0:
+            return ()
+        (values,) = await self.pop_all(((queue, count),))
+        return values
+
+    async def pop_all(self, takes: Sequence[tuple[str, int]]) -> Sequence[Sequence[str]]:
+        requested: Final[list[RedisPipelineLpopOperation]] = [
+            {"key": queue, "count": count} for queue, count in takes if count > 0
+        ]
+        results: Final = iter(await _redis_result(self._cache.async_lpop_pipeline(requested)))
+        return tuple((next(results) or ()) if count > 0 else () for _, count in takes)
