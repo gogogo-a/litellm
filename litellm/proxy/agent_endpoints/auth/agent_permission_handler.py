@@ -602,7 +602,7 @@ class AgentRequestHandler:
         Fetches the team object once and reuses it for both permission sources.
         Declared-but-empty grants stay restricted; see `get_allowed_agents_for_key`.
         """
-        if user_api_key_auth is None:
+        if user_api_key_auth is None or user_api_key_auth.team_id == UI_TEAM_ID:
             return UnrestrictedAgentAccess()
 
         if user_api_key_auth.team_id is None:
@@ -640,10 +640,7 @@ class AgentRequestHandler:
         except Exception as e:
             if strict:
                 raise HTTPException(503, "Agent invocation policy is unavailable") from e
-            # litellm-dashboard is the default UI team and will never have agents;
-            # skip noisy warnings for it.
-            if user_api_key_auth.team_id != UI_TEAM_ID:
-                verbose_logger.warning("Failed to get allowed agents for team: %s", e)
+            verbose_logger.warning("Failed to get allowed agents for team: %s", e)
             return UnrestrictedAgentAccess()
 
     @staticmethod

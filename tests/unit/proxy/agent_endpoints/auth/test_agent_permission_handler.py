@@ -19,6 +19,8 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     AgentRequestHandler,
     RestrictedAgentAccess,
     UnrestrictedAgentAccess,
+    _granted_agent_ids,
+    _strict_agent_access,
     accessible_agents,
 )
 from litellm.redis.stores.auth_cache import AuthObject
@@ -988,6 +990,63 @@ async def test_missing_team_cannot_grant_strict_agent_access(monkeypatch: pytest
     assert await AgentRequestHandler._get_allowed_agents_for_team(
         UserAPIKeyAuth(team_id="missing"), strict=True
     ) == RestrictedAgentAccess(frozenset())
+
+
+@pytest.mark.asyncio
+async def test_team_lookup_outage_outside_strict_mode_logs_and_adds_no_restriction(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from unittest.mock import MagicMock
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(auth_checks, "get_team_object", AsyncMock(side_effect=ConnectionError("team store down")))
+
+    assert (
+        await AgentRequestHandler._get_allowed_agents_for_team(UserAPIKeyAuth(team_id="team"), strict=False)
+        == UnrestrictedAgentAccess()
+    )
+    assert any(
+        record.getMessage() == "Failed to get allowed agents for team: team store down" for record in caplog.records
+    ), caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True])
+async def test_dashboard_session_team_adds_no_team_restriction(monkeypatch: pytest.MonkeyPatch, strict: bool) -> None:
+    from unittest.mock import MagicMock
+    from litellm.proxy import proxy_server
+
+    stores: Final = install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    session: Final = UserAPIKeyAuth(api_key="session", user_id="admin", team_id=UI_TEAM_ID)
+
+    assert await AgentRequestHandler._get_allowed_agents_for_team(session, strict=strict) == UnrestrictedAgentAccess()
+    assert stores.team.lookups == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_agents", "granted"),
+    [((), frozenset()), (("agent-a",), frozenset({"agent-a"}))],
+)
+async def test_dashboard_session_without_teams_resolves_strict_grants_instead_of_503(
+    monkeypatch: pytest.MonkeyPatch, key_agents: tuple[str, ...], granted: frozenset[str]
+) -> None:
+    from unittest.mock import MagicMock
+    from litellm.proxy import proxy_server
+
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    session: Final = UserAPIKeyAuth(
+        api_key="session",
+        user_id="admin",
+        team_id=UI_TEAM_ID,
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="session", agents=list(key_agents)),
+    )
+
+    assert await _granted_agent_ids(session, _strict_agent_access, _single_context) == granted
 
 
 @pytest.mark.asyncio
