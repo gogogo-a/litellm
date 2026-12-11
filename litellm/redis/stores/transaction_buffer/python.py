@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from redis.exceptions import RedisError
 
-from litellm._redis import _coerces_to_true, uses_redis_tls
+from litellm._redis import checks_redis_hostname, uses_redis_tls
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.rust_bridge._rust import RedisStoreError
 
@@ -28,12 +28,9 @@ def needs_python_tls(settings: Mapping[str, object]) -> bool:
         return "ssl_ciphers" in query or "ssl_min_version" in query
     if not uses_redis_tls(settings):
         return False
-    if (
-        not settings.get("startup_nodes")
-        and settings.get("sentinel_nodes")
-        and settings.get("ssl_cert_reqs", "required") not in (None, "none", 0)
-        and not _coerces_to_true(settings.get("ssl_check_hostname"))
-    ):
+    sentinel: Final = not settings.get("startup_nodes") and bool(settings.get("sentinel_nodes"))
+    verifies_certificate: Final = settings.get("ssl_cert_reqs", "required") not in (None, "none", 0)
+    if sentinel and verifies_certificate and not checks_redis_hostname(settings):
         return True
     return settings.get("ssl_ciphers") is not None or settings.get("ssl_min_version") not in (
         None,

@@ -298,6 +298,10 @@ def uses_redis_tls(redis_kwargs: Mapping[str, object]) -> bool:
     return _coerces_to_true(redis_kwargs.get("ssl"))
 
 
+def checks_redis_hostname(redis_kwargs: Mapping[str, object]) -> bool:
+    return _coerces_to_true(redis_kwargs.get("ssl_check_hostname"))
+
+
 def _build_elasticache_iam_provider(redis_kwargs: Mapping[str, object]) -> ElastiCacheIAMCredentialProvider:
     user_name: Final = redis_kwargs.get("aws_iam_user_name")
     cache_name: Final = redis_kwargs.get("aws_iam_cache_name")
