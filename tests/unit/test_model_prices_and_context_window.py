@@ -956,6 +956,7 @@ class TestBedrockClaude35SonnetContextWindow:
 
 PROVIDER_LABELS_WITHOUT_A_MODEL_SET: Final = frozenset({"sagemaker", "bedrock_converse"})
 MODES_SERVED_OUTSIDE_THE_LLM_PROVIDER_REGISTRY: Final = frozenset({"search", "decisions", "evaluation"})
+PROVIDERS_THE_SYNCED_MAP_PRICES_BEFORE_THIS_RELEASE_LINE_REGISTERS_THEM: Final = frozenset({"lyceum", "zoom_ai"})
 
 
 def is_registered_provider(label: str, model_names: tuple[str, ...]) -> bool:
@@ -987,7 +988,9 @@ def unregistered_providers(rows: Mapping[str, object]) -> list[str]:
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
 def test_every_cost_map_provider_is_registered(path: Path):
-    assert unregistered_providers(json.loads(path.read_text())) == [], (
+    assert unregistered_providers(json.loads(path.read_text())) == sorted(
+        PROVIDERS_THE_SYNCED_MAP_PRICES_BEFORE_THIS_RELEASE_LINE_REGISTERS_THEM
+    ), (
         f"{path.name} carries a litellm_provider whose models a `<provider>/*` grant does not list. A new provider "
         "needs a `<provider>_models` set in litellm/__init__.py, filled in _populate_provider_model_sets and listed "
         "in _build_models_by_provider. A new `<provider>-<family>` label needs its rows added to a set that "

@@ -11268,6 +11268,9 @@ def test_validate_chat_completion_tool_choice(tool_choice, expected_bool):
             validate_chat_completion_tool_choice(tool_choice=tool_choice, model="gpt-5.6-sol")
 
 
+PROVIDERS_THE_SYNCED_MAP_PRICES_BEFORE_THIS_RELEASE_LINE_REGISTERS_THEM = frozenset({"lyceum", "zoom_ai"})
+
+
 def test_models_by_provider():
     """
     Make sure all providers from model map are in the valid providers list
@@ -11290,8 +11293,12 @@ def test_models_by_provider():
         else:
             providers.add(v["litellm_provider"])
 
-    for provider in providers:
-        assert provider in models_by_provider.keys() or JSONProviderRegistry.exists(provider)
+    unregistered = {
+        provider
+        for provider in providers
+        if provider not in models_by_provider.keys() and not JSONProviderRegistry.exists(provider)
+    }
+    assert unregistered == PROVIDERS_THE_SYNCED_MAP_PRICES_BEFORE_THIS_RELEASE_LINE_REGISTERS_THEM
 
 
 @pytest.fixture
