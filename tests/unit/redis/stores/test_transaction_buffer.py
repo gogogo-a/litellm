@@ -41,6 +41,17 @@ _QUEUES: Final = (
         ({"host": "localhost", "ssl": False, "ssl_min_version": TLSVersion.TLSv1_3}, False),
         ({"url": "rediss://localhost/0", "ssl_min_version": TLSVersion.TLSv1_3}, False),
         ({"url": "rediss://localhost/0?ssl_ciphers=ECDHE%2BAESGCM"}, True),
+        ({"sentinel_nodes": (("localhost", 26379),), "service_name": "primary", "ssl": True}, True),
+        (
+            {
+                "sentinel_nodes": (("localhost", 26379),),
+                "service_name": "primary",
+                "ssl": True,
+                "ssl_check_hostname": True,
+            },
+            False,
+        ),
+        ({"sentinel_nodes": (("localhost", 26379),), "service_name": "primary", "ssl": False}, False),
         (
             {"url": "rediss://localhost", "startup_nodes": ("localhost",), "ssl": True, "ssl_ciphers": "ECDHE+AESGCM"},
             True,
