@@ -164,7 +164,16 @@ fn supports_buffer_tls(params: &Params) -> bool {
     let (tls, from_url) = match &params.target {
         Target::Standalone(target) => (target.tls.is_some(), false),
         Target::Cluster(target) => (target.tls.is_some(), false),
-        Target::Sentinel(target) => (target.tls.is_some(), false),
+        Target::Sentinel(target) => {
+            if target
+                .tls
+                .as_ref()
+                .is_some_and(|tls| tls.verify_certificate && !tls.check_hostname)
+            {
+                return false;
+            }
+            (target.tls.is_some(), false)
+        }
         Target::Url(target) => (target.tls.is_some(), true),
         Target::Unix(_) => (false, false),
     };
@@ -745,6 +754,16 @@ mod tests {
     #[case::url_ignores_host_ciphers("url: rediss://localhost/\n    ssl_ciphers: ECDHE+AESGCM", &[], true)]
     #[case::environment_policy("host: localhost\n    ssl: true", &[("REDIS_SSL_CIPHERS", "ECDHE+AESGCM")], false)]
     #[case::no_cipher_policy("host: localhost\n    ssl: true", &[], true)]
+    #[case::sentinel_checks_the_advertised_address(
+        "sentinel_nodes: [[localhost, 26379]]\n    service_name: primary\n    ssl: true",
+        &[],
+        false
+    )]
+    #[case::sentinel_checks_hostname(
+        "sentinel_nodes: [[localhost, 26379]]\n    service_name: primary\n    ssl: true\n    ssl_check_hostname: true",
+        &[],
+        true
+    )]
     #[tokio::test]
     async fn only_supported_tls_policies_get_a_rust_transaction_buffer(
         #[case] redis: &str,
