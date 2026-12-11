@@ -34,6 +34,7 @@ _CACHE_PARAMETER_HELPERS: Final = frozenset(
         "litellm/proxy/common_utils/hook_cache.py",
         "litellm/proxy/common_utils/state_cache.py",
         "litellm/proxy/common_utils/user_api_key_cache.py",
+        "litellm/redis/stores/transaction_buffer/python.py",
         "litellm/router_rust/routing_stores.py",
         "litellm/router_utils/routing_prefetch.py",
         "litellm/utils.py",
@@ -120,7 +121,7 @@ def test_every_redis_producer_declares_a_key_family() -> None:
     """A module that reads or writes a shared cache without a declared target renders as a
     bare ``redis.get`` / ``redis.mget`` (flat under the request span, or an unnamed INTERNAL root
     for a background job), which is exactly what the sensitive-data pin read, the rate-limiter
-    MGET and the budget-reset job did in production. Only process-local callers are exempt."""
+    MGET and the budget-reset job did in production. Cache helpers inherit their caller's target."""
     exempt: Final = _CACHE_PARAMETER_HELPERS | _IN_MEMORY_ONLY_CALLERS
     undeclared: Final = tuple(
         name
