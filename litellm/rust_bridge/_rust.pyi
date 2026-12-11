@@ -516,6 +516,7 @@ class ActiveTeams:
 @final
 class TransactionBuffer:
     LEGACY_PUBLISH_SCRIPT: ClassVar[str]
+    legacy_queues: ClassVar[list[str]]
     def __new__(cls, client: RedisClient | None) -> TransactionBuffer: ...
     @staticmethod
     def legacy_receipt_key(namespace: str | None, queue: str, delivery: str) -> str: ...

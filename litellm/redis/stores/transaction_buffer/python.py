@@ -5,8 +5,9 @@ from ssl import TLSVersion
 from typing import TYPE_CHECKING, Final, TypeVar
 from urllib.parse import parse_qs, urlsplit
 
-from redis.exceptions import RedisError
+from redis.exceptions import NoPermissionError, RedisError
 
+from litellm._logging import verbose_proxy_logger
 from litellm._redis import checks_redis_hostname, uses_redis_tls
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import REDIS_SPEND_LOGS_BUFFER_KEY, REDIS_SPEND_LOGS_BUFFER_MAX_ROWS
@@ -57,6 +58,8 @@ class PythonTransactionBuffer:
     def __init__(self, cache: RedisCache) -> None:
         self._cache: Final = cache
         self._publish_once: Final = cache.async_register_script(TransactionBuffer.LEGACY_PUBLISH_SCRIPT)
+        self._publish_probe: Final = cache.async_register_script("return 1")
+        self._scripted_legacy: bool | None = None
 
     async def push(self, queue: str, values: Sequence[str]) -> int:
         return await _redis_result(self._cache.async_rpush(queue, values))
@@ -76,16 +79,50 @@ class PythonTransactionBuffer:
     async def lengths(self, queues: Sequence[str]) -> Sequence[int]:
         return await _redis_result(self._cache.async_llen_pipeline(queues))
 
+    async def _supports_legacy_receipts(self) -> bool:
+        if self._scripted_legacy is not None:
+            return self._scripted_legacy
+        try:
+            for queue in TransactionBuffer.legacy_queues:
+                await self._publish_probe((queue,), ())
+        except NoPermissionError:
+            verbose_proxy_logger.warning(
+                "Redis denied scripting, falling back to list writes without spend delivery receipts"
+            )
+            self._scripted_legacy = False
+            return False
+        self._scripted_legacy = True
+        return True
+
     async def publish_legacy(
         self, delivery: str, entries: Sequence[tuple[str, str]], max_len: int = 10_000, ttl: int = 86_400
     ) -> Sequence[int]:
         grouped: Final[dict[str, list[str]]] = {}  # mutable-ok: group payloads by queue in first-seen order
         for queue, value in entries:
             grouped.setdefault(queue, []).append(value)
+        if not grouped:
+            return ()
+        scripted: Final = await _redis_result(self._supports_legacy_receipts())
+        if not scripted:
+            return await _redis_result(
+                self._cache.async_rpush_pipeline(
+                    tuple(
+                        {
+                            "key": queue,
+                            "values": values,
+                            "max_len": REDIS_SPEND_LOGS_BUFFER_MAX_ROWS
+                            if queue == REDIS_SPEND_LOGS_BUFFER_KEY
+                            else max_len,
+                            "ttl": ttl,
+                        }
+                        for queue, values in grouped.items()
+                    )
+                )
+            )
         lengths: Final[list[int]] = []  # mutable-ok: collect ordered script replies
         for queue, values in grouped.items():
-            receipt = TransactionBuffer.legacy_receipt_key(self._cache.namespace, queue, delivery)
             cap = REDIS_SPEND_LOGS_BUFFER_MAX_ROWS if queue == REDIS_SPEND_LOGS_BUFFER_KEY else max_len
+            receipt = TransactionBuffer.legacy_receipt_key(self._cache.namespace, queue, delivery)
             length = await _redis_result(self._publish_once((queue, receipt), (cap, ttl, *values)))
             if not isinstance(length, int):
                 raise RedisStoreError("decode", "Redis transaction publication did not return a list length")

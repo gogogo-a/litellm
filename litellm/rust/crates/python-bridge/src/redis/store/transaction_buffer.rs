@@ -3,7 +3,7 @@ use std::time::Duration;
 use litellm_redis_client::Namespace;
 use litellm_redis_store::{
     ErrorKind,
-    transaction_buffer::{LegacySpendBatch, PUBLISH_ONCE, Queue, TransactionBuffer},
+    transaction_buffer::{LEGACY_QUEUES, LegacySpendBatch, PUBLISH_ONCE, Queue, TransactionBuffer},
 };
 use pyo3::prelude::*;
 
@@ -36,6 +36,11 @@ impl PyTransactionBuffer {
     #[classattr]
     const LEGACY_PUBLISH_SCRIPT: &'static str = PUBLISH_ONCE;
 
+    #[classattr]
+    fn legacy_queues() -> Vec<&'static str> {
+        LEGACY_QUEUES.iter().copied().map(<&str>::from).collect()
+    }
+
     #[staticmethod]
     fn legacy_receipt_key(
         namespace: Option<&str>,
@@ -43,7 +48,7 @@ impl PyTransactionBuffer {
         delivery: &str,
     ) -> PyResult<String> {
         Namespace::new(namespace.unwrap_or_default())
-            .sibling(queue.0.into(), delivery)
+            .colocated_sibling(queue.0.into(), delivery)
             .ok_or_else(|| {
                 RedisStoreError::new_err((
                     <&'static str>::from(ErrorKind::Decode),
